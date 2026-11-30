@@ -7,8 +7,8 @@ import { toToolError, toToolResult } from "../lib/tool-output.js";
 
 export const name = "local_vector_memory_memory_vector_status";
 export const description =
-  "查看所有 HanaAgent 记忆库（facts.db）的向量覆盖情况：每个 agent 有多少条事实、多少条已嵌入、" +
-  "多少条待补、用的是哪个嵌入模型，以及后台自动补全是否在跑。";
+  "查看所有 HanaAgent 记忆库的向量覆盖情况：每个 agent 有多少条事实、多少条已嵌入、多少条待补、" +
+  "用的是哪个嵌入模型，分层记忆（会话摘要/长期画像/日记）有多少块已建索引，以及后台自动补全是否在跑。";
 
 export const parameters = {
   type: "object",
@@ -27,7 +27,8 @@ export async function execute(input = {}) {
     if (a.error) return `- ${a.agent}: 读取失败（${a.error}）`;
     const pct = Math.round((a.coverage || 0) * 100);
     const stale = a.stale_model_rows ? `，旧模型 ${a.stale_model_rows}` : "";
-    return `- ${a.agent}: ${a.embeddings}/${a.facts}（${pct}%）待补 ${a.pending_jobs}${stale}`;
+    const doc = a.docs && a.docs.chunks ? `；分层 ${a.docs.embeddings}/${a.docs.chunks} 块` : "";
+    return `- ${a.agent}: ${a.embeddings}/${a.facts}（${pct}%）待补 ${a.pending_jobs}${stale}${doc}`;
   });
 
   const rt = snapshot();

@@ -9,8 +9,9 @@ import { toToolError, toToolResult } from "../lib/tool-output.js";
 
 export const name = "local_vector_memory_search_memory_plus";
 export const description =
-  "用向量+关键词混合检索 HanaAgent 的长期记忆（facts.db）。比原生 search_memory 多了语义召回和打分分解，" +
-  "适合查「用户过去说过什么、做过什么决定、有什么偏好」。返回每条命中的 semantic/fts/tag/recency 分解。";
+  "用向量+关键词混合检索 HanaAgent 的记忆：facts.db 的长期事实，加上分层记忆里的会话摘要/长期画像/日记。" +
+  "比原生 search_memory 多了语义召回和打分分解，适合查「用户过去说过什么、做过什么决定、有什么偏好」。" +
+  "返回每条命中的 semantic/fts/tag/recency 分解；docSource 字段标明是事实还是哪一层记忆。";
 
 export const parameters = {
   type: "object",
@@ -45,11 +46,19 @@ export async function execute(input = {}, ctx = {}) {
   const hits = result.results || [];
   const lines = hits.map((hit, index) => {
     const flags = `sem=${hit.semanticScore.toFixed(3)} fts=${hit.ftsScore.toFixed(3)} tag=${hit.tagScore.toFixed(2)} rec=${hit.recencyScore.toFixed(2)}`;
-    return `${index + 1}. [${hit.score.toFixed(3)}] ${hit.fact}\n     #${hit.id} ${flags} src=${hit.source}`;
+    const where = hit.docSource
+      ? `${hit.docSource}${hit.day ? ` ${hit.day}` : ""}${hit.heading ? ` "${hit.heading}"` : ""}`
+      : `#${hit.id}`;
+    return `${index + 1}. [${hit.score.toFixed(3)}] ${hit.fact}\n     ${where} ${flags} src=${hit.source}`;
   });
   const warnings = (result.warnings || []).map((w) => `- ⚠️ ${w}`).join("\n");
+  const pools = [
+    `关键词 ${result.fts_pool}`,
+    `向量池 ${result.vector_pool}`,
+  ];
+  if (result.doc_pool) pools.push(`分层记忆 ${result.doc_hits}/${result.doc_pool} 块`);
   const text = [
-    `agent=${agent} 命中 ${hits.length} 条（候选：关键词 ${result.fts_pool} / 向量池 ${result.vector_pool}）`,
+    `agent=${agent} 命中 ${hits.length} 条（候选：${pools.join(" / ")}）`,
     ...lines,
     warnings,
   ].filter(Boolean).join("\n");

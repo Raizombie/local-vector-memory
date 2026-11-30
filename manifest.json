@@ -102,6 +102,24 @@
             "enum": ["minmax", "linear"],
             "default": "minmax",
             "description": "minmax：先把语义与关键词各自在候选集内归一化到 0-1 再加权，两边量纲对齐；linear：直接加权相加（旧行为，语义容易被关键词量纲盖住）"
+          },
+          "docIndex": {
+            "type": "boolean",
+            "title": "索引分层记忆",
+            "default": true,
+            "description": "1.6 起记忆摊成了会话摘要/长期画像/周报/日记，这些不在 facts.db 里。打开后给它们单独建一份索引（App 自己的 index.db），facts.db 不动。"
+          },
+          "docSources": {
+            "type": "string",
+            "title": "分层记忆索引范围",
+            "default": "summary",
+            "description": "summary：只索引 summaries/*.json（结构规整、生成后不再变，推荐）；layer：只索引 longterm/week/today；all：全都要"
+          },
+          "docCandidates": {
+            "type": "number",
+            "title": "分层记忆候选数",
+            "default": 12,
+            "description": "分层记忆每次最多召回多少块，再与 facts 结果合并排序"
           }
         }
       }
