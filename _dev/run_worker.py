@@ -1,4 +1,4 @@
-import json, subprocess, sys, os
+﻿import json, subprocess, sys, os
 
 WORKER = r"G:\OH-WorkSpace\sora\local-vector-memory\python\vector_memory.py"
 HOME = r"C:\Users\Raison\.hanako"
@@ -13,7 +13,7 @@ CONFIG = {
     "vector_candidates": 80,
     "fusion": "minmax",
     "timeout_ms": 30000,
-    "doc_sources": "summary",
+    "doc_sources": "studio,summary",
     "doc_candidates": 12,
 }
 
@@ -34,7 +34,7 @@ req = {"cmd": cmd, "home": HOME, "agent": "sora", "data_dir": DATA, "config": CO
 if cmd in ("docs", "backfill", "maintain"):
     req["limit"] = int(sys.argv[2]) if len(sys.argv) > 2 else 20
 if cmd == "search":
-    req["query"] = sys.argv[2] if len(sys.argv) > 2 else "插件迁移"
+    req["query"] = sys.argv[2] if len(sys.argv) > 2 else "鎻掍欢杩佺Щ"
     req["limit"] = int(sys.argv[3]) if len(sys.argv) > 3 else 8
 
 data, err = run(req)
@@ -43,3 +43,4 @@ print(json.dumps(data, ensure_ascii=False, indent=2)[:4000])
 if err:
     print("=== stderr ===")
     print(err[:2000])
+

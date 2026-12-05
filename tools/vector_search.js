@@ -47,7 +47,7 @@ export async function execute(input = {}, ctx = {}) {
   const lines = hits.map((hit, index) => {
     const flags = `sem=${hit.semanticScore.toFixed(3)} fts=${hit.ftsScore.toFixed(3)} tag=${hit.tagScore.toFixed(2)} rec=${hit.recencyScore.toFixed(2)}`;
     const where = hit.docSource
-      ? `${hit.docSource}${hit.day ? ` ${hit.day}` : ""}${hit.heading ? ` "${hit.heading}"` : ""}`
+      ? `${hit.docSource}${hit.day ? ` ${hit.day}` : ""}${hit.heading ? ` "${hit.heading}"` : ""}${hit.refs ? ` · ref ${hit.refs}` : ""}`
       : `#${hit.id}`;
     return `${index + 1}. [${hit.score.toFixed(3)}] ${hit.fact}\n     ${where} ${flags} src=${hit.source}`;
   });

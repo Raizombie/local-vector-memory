@@ -440,10 +440,15 @@ CREATE TABLE IF NOT EXISTS doc_embeddings (
 CREATE INDEX IF NOT EXISTS idx_doc_embeddings_model ON doc_embeddings(model, dims);
 """
 
-# 文档索引默认只接会话摘要：它结构最规整、生成后不再变、信息密度最高。
-# 长期/周/日三层加起来不到 4KB，等这一步跑顺了再打开。
-DOC_SOURCES_DEFAULT = "summary"
+# 1.6.19 起记忆产物搬进了 studios/<id>/contextloom/studio.db，
+# 那边已经是切好的句子（sentences[].text + sources[]），不再需要自己分块。
+# summary 指向旧的 agents/<id>/memory/summaries/*.json（已停写，作为历史存档保留）。
+DOC_SOURCES_DEFAULT = "studio,summary"
 DOC_CHUNK_CHARS = 600
+
+# studio.db 里值得索引的 kind（kind_id → 源名）
+STUDIO_KINDS = {2: "facts", 3: "longterm", 5: "segment", 7: "diary"}
+STUDIO_PREFIX = "studio:"
 
 
 def index_db_path(req, home):
@@ -563,6 +568,144 @@ def chunks_for_markdown(path, day_hint=None):
     return out
 
 
+def studio_db_paths(home):
+    """列出 studios/*/contextloom/studio.db（一个 Studio 一个库）。"""
+    base = os.path.join(home, "studios")
+    out = []
+    if not os.path.isdir(base):
+        return out
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name, "contextloom", "studio.db")
+        if os.path.exists(path):
+            out.append((name, path))
+    return out
+
+
+def chunk_sentences(sentences, max_chars=DOC_CHUNK_CHARS):
+    """把带 sources 的句子数组聚成块：既保留溯源，又不让单块太短。"""
+    out, buf, refs = [], [], []
+    for item in sentences or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        if buf and len("\n".join(buf + [text])) > max_chars:
+            out.append({"text": "\n".join(buf), "refs": list(dict.fromkeys(refs))})
+            buf, refs = [], []
+        buf.append(text)
+        for src in item.get("sources") or []:
+            if isinstance(src, str):
+                refs.append(src)
+    if buf:
+        out.append({"text": "\n".join(buf), "refs": list(dict.fromkeys(refs))})
+    return out
+
+
+def chunks_for_studio_body(source, body):
+    """把 studio.db 的 body 变成统一的块格式。
+
+    refs 存成 memory_dig 认的格式（segment:<id> / diary:<id> / longterm:<id>），
+    这样搜到一条就能直接拿 ref 去下钻原文。
+    """
+    node_id = str(body.get("id") or "").strip()
+    node_ref = "%s:%s" % (source, node_id) if node_id else None
+    if source in ("segment", "diary"):
+        day = body.get("day") or str(body.get("occurredAt") or "")[:10] or None
+        heading = body.get("title") or body.get("day") or None
+        return [
+            {"heading": heading, "content": piece["text"], "day": day,
+             "refs": node_ref or ",".join(piece["refs"])}
+            for piece in chunk_sentences(body.get("sentences"))
+        ]
+    if source == "longterm":
+        return [
+            {"heading": "长期画像", "content": piece["text"],
+             "day": body.get("day"), "refs": node_ref or ",".join(piece["refs"])}
+            for piece in chunk_sentences(body.get("portrait"))
+        ]
+    if source == "facts":
+        out = []
+        for fact in body.get("facts") or []:
+            if not isinstance(fact, dict):
+                continue
+            text = str(fact.get("text") or "").strip()
+            if not text:
+                continue
+            out.append({
+                "heading": "重要事实", "content": text,
+                "day": fact.get("confirmedDay") or body.get("day"),
+                "refs": node_ref or ",".join([s for s in (fact.get("sources") or []) if isinstance(s, str)]),
+            })
+        return out
+    return []
+
+
+def collect_studio_entries(home, agent):
+    """把 studio.db 的记忆产物读成与文件等价的条目。
+
+    longterm / facts 是版本化快照（body 带 version / previous），
+    只取最新那一版；segment / diary 是增量内容，全保留。
+    """
+    entries = []
+    latest = {}
+    for studio_id, db in studio_db_paths(home):
+        try:
+            con = sqlite3.connect(
+                "file:%s?mode=ro" % db.replace("?", "%3f"), uri=True, timeout=10
+            )
+            con.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+            con.row_factory = sqlite3.Row
+        except Exception as err:
+            log("studio.db 打不开 %s：%s" % (db, err))
+            continue
+        try:
+            rows = con.execute(
+                "SELECT seq, item_id, kind_id, body FROM items "
+                "WHERE kind_id IN (2, 3, 5, 7) ORDER BY seq"
+            ).fetchall()
+        except Exception as err:
+            log("studio.db 读取失败 %s：%s" % (db, err))
+            rows = []
+        finally:
+            con.close()
+
+        for row in rows:
+            source = STUDIO_KINDS.get(row["kind_id"])
+            if not source:
+                continue
+            raw = row["body"]
+            if not isinstance(raw, str):
+                continue
+            try:
+                body = json.loads(raw)
+            except Exception:
+                continue
+            if str(body.get("agent") or "") != agent:
+                continue
+            entry = {
+                "vpath": "%s%s:%s:%s" % (STUDIO_PREFIX, studio_id, source, row["item_id"]),
+                "source": source,
+                "day": body.get("day") or str(body.get("occurredAt") or "")[:10] or None,
+                "raw": raw,
+                "body": body,
+                "version": int(body.get("version") or 0),
+                "seq": int(row["seq"]),
+            }
+            if source in ("longterm", "facts"):
+                key = (studio_id, source)
+                best = latest.get(key)
+                if best is None or (entry["version"], entry["seq"]) > (best["version"], best["seq"]):
+                    latest[key] = entry
+            else:
+                entries.append(entry)
+
+    entries.extend(latest.values())
+    for entry in entries:
+        entry["chunks"] = chunks_for_studio_body(entry["source"], entry["body"])
+    return [e for e in entries if e["chunks"]]
+
+
 def doc_sources(home, agent, enabled):
     """列出要索引的文件：(source, path, day_hint)。"""
     wanted = {s.strip() for s in str(enabled or "").split(",") if s.strip()}
@@ -590,12 +733,37 @@ def doc_sources(home, agent, enabled):
     return found
 
 
+def ensure_doc_columns(con):
+    """老库升级：doc_chunks 需要 refs 列（溯源锚点）。"""
+    cols = {row[1] for row in con.execute("PRAGMA table_info(doc_chunks)").fetchall()}
+    if "refs" not in cols:
+        try:
+            con.execute("ALTER TABLE doc_chunks ADD COLUMN refs TEXT")
+            con.commit()
+        except sqlite3.Error as err:
+            log("加 refs 列失败：%s" % err)
+
+
 def refresh_doc_index(con, config, home, agent, limit):
     """同步索引：变了的重切重嵌，文件没了的删块。幂等，随时可重入。"""
-    enabled = str(config.get("doc_sources") or DOC_SOURCES_DEFAULT)
+    enabled_raw = str(config.get("doc_sources") or DOC_SOURCES_DEFAULT)
+    enabled = {s.strip() for s in enabled_raw.split(",") if s.strip()}
     model = str(config.get("model") or "").strip()
     dims = int(config.get("dims") or 0)
-    files = doc_sources(home, agent, enabled)
+    ensure_doc_columns(con)
+
+    # studio.db 里的记忆产物：当成虚拟文件参与同一套对账/增量逻辑
+    studio_cache = {}
+    if "studio" in enabled or "all" in enabled:
+        try:
+            for entry in collect_studio_entries(home, agent):
+                studio_cache[entry["vpath"]] = entry
+        except Exception as err:
+            log("studio 源读取失败：%s" % err)
+
+    files = doc_sources(home, agent, enabled_raw)
+    for vpath, entry in studio_cache.items():
+        files.append((entry["source"], vpath, entry["day"]))
     seen = {path for _, path, _ in files}
 
     # 1) 对账：文件已消失的块全删
@@ -610,24 +778,35 @@ def refresh_doc_index(con, config, home, agent, limit):
             con.execute("DELETE FROM doc_files WHERE source_path = ?", (row["source_path"],))
             removed += 1
 
-    # 2) 粗筛：文件 hash 没变就跳过
+    # 2) 粗筛：内容 hash 没变就跳过
     changed = []
     for source, path, day_hint in files:
-        try:
-            with open(path, "rb") as fh:
-                raw = fh.read()
-        except Exception:
-            continue
-        digest = hashlib.sha256(raw).hexdigest()
+        entry = studio_cache.get(path)
+        if entry is not None:
+            chunks = entry["chunks"]
+            digest = hashlib.sha256(
+                "\n".join(
+                    chunk["content"] + "|" + (chunk.get("refs") or "") for chunk in chunks
+                ).encode("utf-8")
+            ).hexdigest()
+            if not chunks:
+                continue
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+            except Exception:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            if source == "summary":
+                chunks = chunks_for_summary(path)
+            else:
+                chunks = chunks_for_markdown(path, day_hint)
         row = con.execute(
             "SELECT file_hash FROM doc_files WHERE source_path = ?", (path,)
         ).fetchone()
         if row and row["file_hash"] == digest:
             continue
-        if source == "summary":
-            chunks = chunks_for_summary(path)
-        else:
-            chunks = chunks_for_markdown(path, day_hint)
         changed.append((source, path, day_hint, digest, chunks))
     if removed:
         con.commit()
@@ -643,7 +822,12 @@ def refresh_doc_index(con, config, home, agent, limit):
         for index, chunk in enumerate(chunks):
             chash = content_hash(chunk["content"])
             if chash in old_by_hash:
-                keep.add(old_by_hash[chash])
+                cid = old_by_hash[chash]
+                con.execute(
+                    "UPDATE doc_chunks SET refs = ? WHERE id = ?",
+                    (chunk.get("refs") or None, cid),
+                )
+                keep.add(cid)
                 continue
             fresh.append((index, chunk, chash))
         for row in old:
@@ -653,10 +837,11 @@ def refresh_doc_index(con, config, home, agent, limit):
         for index, chunk, chash in fresh:
             cur = con.execute(
                 """
-                INSERT INTO doc_chunks(source_path, source, agent, day, heading, chunk_index, content, content_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO doc_chunks(source_path, source, agent, day, heading, chunk_index, content, content_hash, refs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (path, source, agent, chunk["day"], chunk["heading"], index, chunk["content"], chash),
+                (path, source, agent, chunk["day"], chunk["heading"], index,
+                 chunk["content"], chash, chunk.get("refs") or None),
             )
             pending.append((cur.lastrowid, chunk["content"], chash))
         con.execute(
@@ -771,7 +956,7 @@ def doc_stats(con, agent, config):
 def doc_candidates(con, query, query_vector, config, agent, limit):
     """文档块的召回：关键词 LIKE + 向量余弦，两路各自归一化后再并。"""
     rows = con.execute(
-        "SELECT id, source, day, heading, content FROM doc_chunks WHERE agent = ?", (agent,)
+        "SELECT id, source, day, heading, content, refs FROM doc_chunks WHERE agent = ?", (agent,)
     ).fetchall()
     if not rows:
         return [], {}
@@ -841,6 +1026,7 @@ def doc_candidates(con, query, query_vector, config, agent, limit):
             "docSource": row["source"],
             "heading": row["heading"],
             "day": row["day"],
+            "refs": row["refs"],
         })
     return out, {"pool": len(rows), "scored": len(scored)}
 

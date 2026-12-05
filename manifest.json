@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "local-vector-memory",
   "name": "本地向量记忆",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "给 HanaAgent 的 facts.db 加一层本地向量索引：FTS5 + 语义混合检索、跨 agent 自动补嵌入、嵌入模型体检。数据仍以 facts.db 为准，向量只是旁车。",
   "entry": "index.js",
   "icon": "assets/icon.svg",
@@ -112,8 +112,8 @@
           "docSources": {
             "type": "string",
             "title": "分层记忆索引范围",
-            "default": "summary",
-            "description": "summary：只索引 summaries/*.json（结构规整、生成后不再变，推荐）；layer：只索引 longterm/week/today；all：全都要"
+            "default": "studio,summary",
+            "description": "studio：读 studios/*/contextloom/studio.db 的 segment/diary/longterm/facts（1.6.19 起的新存储，只有最近几天）；summary：读旧的 memory/summaries/*.json（已停写，但是历史全量）；两者可逗号共隔同时开"
           },
           "docCandidates": {
             "type": "number",
