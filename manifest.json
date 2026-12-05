@@ -3,7 +3,7 @@
   "id": "local-vector-memory",
   "name": "本地向量记忆",
   "version": "1.2.0",
-  "description": "给 HanaAgent 的 facts.db 加一层本地向量索引：FTS5 + 语义混合检索、跨 agent 自动补嵌入、嵌入模型体检。数据仍以 facts.db 为准，向量只是旁车。",
+  "description": "给 HanaAgent 的记忆加一层本地向量索引：事实库（facts.db）加上 1.6 的分层记忆（会话摘要 / 话题段 / 日记 / 长期画像 / 重要事实），FTS5 + 语义混合检索、跨 agent 自动补嵌入、嵌入模型体检。向量只是旁车，不改记忆正文。",
   "entry": "index.js",
   "icon": "assets/icon.svg",
   "minAppVersion": "1.0.6-beta",
