@@ -16,6 +16,9 @@
   - 本地：LM Studio（默认 `http://127.0.0.1:1234/v1`）、Ollama、vLLM
   - 云端：SiliconFlow、OpenAI 等
 
+> 分层记忆索引（下文那节）跟着 Hana 的记忆存储走：**1.6.19 及以上**读 `studios/*/contextloom/studio.db`，
+> 更早的版本读 `agents/*/memory/summaries/*.json`。两个源可以同时开，升级不会丢历史。
+
 ## 安装
 
 1. 解压出 `local-vector-memory` 文件夹，整个放进 `<HANA_HOME>/apps/`
@@ -60,11 +63,46 @@
 
 给 agent 5 个工具，你平时不用手动调：
 
-- `search_memory_plus` — 语义 + 关键词混合检索（agent 问"以前说过什么"时会用）
-- `memory_vector_status` — 各 agent 的覆盖度、运行状态、最近错误
+- `search_memory_plus` — 语义 + 关键词混合检索：**事实库与分层记忆一起搜**，结果里标明来自哪一层
+- `memory_vector_status` — 各 agent 的覆盖度（事实 + 分层块）、运行状态、最近错误
 - `memory_vector_backfill` — 手动补全；**换嵌入模型后用它重建**
 - `memory_vector_probe` — 嵌入模型体检
 - `memory_vector_configure` — 直接改配置
+
+## 分层记忆索引（v1.1 起）
+
+Hana 1.6 把记忆拆成了好几层，`facts.db` 只是其中一层。这个 App 额外给其它层建一份语义索引，
+存在自己的 `index.db` 里（`app-data/local-vector-memory/`），**不动原生库的一张表**。
+
+| 层 | 来源 | 为什么索引 |
+|---|---|---|
+| 会话摘要 `summary` | `memory/summaries/*.json` | 历史全量，1.6.19 后停止新增，负责补旧账 |
+| 话题段 `segment` | `studio.db` kind 5 | 1.6.19 起的主存储，已经是切好的句子 |
+| 重要事实 `facts` | `studio.db` kind 2 | 每个 agent 的最新版事实快照 |
+| 日记 `diary` | `studio.db` kind 7 | 按天聚合，历史短期记忆 |
+| 长期画像 `longterm` | `studio.db` kind 3 | 只取最新一版画像，不索引历史版本 |
+
+一条命中长这样：
+
+```
+3. [0.782] Raison纠正我向量记忆是我们自己移植的，并说更关心它和现在记忆系统的适配程度。
+     segment 2026-11-30 "向量记忆与1.6分层适配实测" · ref segment:a9c63b3d-…
+```
+
+`ref` 是 `memory_dig` 认的格式，拿到就能直接下钻原文，所以索引层不存全文也不丢可追溯性。
+
+### 为什么有些层故意不索引
+
+- **`dialogue`**（逐条消息投影，270+ 条）：内容与 `segment` 高度重叠，索引它等于把对话再抄一遍，
+  还会把同一个意思占满多次，稀释语义召回。要原文就顺着 `segment` 的 `ref` 下钻。
+- **`loom.envelope`**（8 万+ 条）：底层事件流只存 `contentRef.sha256` 引用，本身没有正文。
+- **原始会话 `sessions/*.jsonl`**：体量大、重复度高，性价比不划算。
+
+### 覆盖范围的一个现实
+
+`studio.db` 里的是**滚动窗口**：实测 segment 只保最近五天、diary 最近四天，更早的会被压掉。
+所以 `docSources` 默认是 `studio,summary` 两个一起开——新的管当下，旧摘要补历史。
+只开 `studio` 会让搜索退化成只有最近几天。
 
 ### 自动补全的两种方式（可以分别开关）
 
@@ -95,14 +133,17 @@
 
 ## 数据与安全
 
-- 你的记忆仍然存在原来的 `facts.db` 里，这个 App 只加了两张**旁车表**（`fact_embeddings` / `fact_embedding_jobs`）。删掉 App 不影响任何记忆正文。
+- 事实层的向量仍然寄存在原来的 `facts.db` 里（`fact_embeddings` / `fact_embedding_jobs` 两张旁车表），
+  正文一个字都不动；分层索引全部存在 App 自己的 `index.db` 里。删掉 App 只丢向量和索引，不影响任何记忆正文。
 - 所有数据库操作在本地 python 子进程里完成，不联网。
 - 只有调用 embedding 服务时才发请求；配本地 LM Studio 就是完全离线。
-- 记忆被删或修改时，触发器会让向量自动跟着删/重算，不会留孤儿数据。
+- 记忆被删或修改时，触发器会让向量自动跟着删/重算；分层索引每次同步也会对账，源消失的块会被清掉。
 
 ## 已知限制
 
 - **换嵌入模型后必须跑一次 `backfill` 重建**（App 会自动把"属于旧模型"的向量判为过期重嵌，不用手动清）。
+- **`facts.db` 在 1.6.19 起不再写入**：885 条老事实的向量还在、还能搜，但源停在 2026-11-29，之后新增的事实进了 `studio.db`。
+- **分层新源覆盖面窄**：`studio.db` 的 segment/diary 是滚动窗口（几天），所以默认两个源一起开。
 - 事件驱动依赖宿主的会话事件广播；如果你把「定时轮询」也关了，信号一丢就没人兜底。
   拿不准就两个都开，成本很低。
 - 嵌入模型的绝对能力有上限：像"表达感谢"和"表达认可"这种细粒度区分，模型本身分不清，排序算法救不了。

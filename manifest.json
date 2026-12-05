@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "local-vector-memory",
   "name": "本地向量记忆",
-  "version": "1.0.0",
-  "description": "给 HanaAgent 的 facts.db 加一层本地向量索引：FTS5 + 语义混合检索、跨 agent 自动补嵌入、嵌入模型体检。数据仍以 facts.db 为准，向量只是旁车。",
+  "version": "1.2.0",
+  "description": "给 HanaAgent 的记忆加一层本地向量索引：事实库（facts.db）加上 1.6 的分层记忆（会话摘要 / 话题段 / 日记 / 长期画像 / 重要事实），FTS5 + 语义混合检索、跨 agent 自动补嵌入、嵌入模型体检。向量只是旁车，不改记忆正文。",
   "entry": "index.js",
   "icon": "assets/icon.svg",
   "minAppVersion": "1.0.6-beta",
@@ -102,6 +102,24 @@
             "enum": ["minmax", "linear"],
             "default": "minmax",
             "description": "minmax：先把语义与关键词各自在候选集内归一化到 0-1 再加权，两边量纲对齐；linear：直接加权相加（旧行为，语义容易被关键词量纲盖住）"
+          },
+          "docIndex": {
+            "type": "boolean",
+            "title": "索引分层记忆",
+            "default": true,
+            "description": "1.6 起记忆摊成了会话摘要/长期画像/周报/日记，这些不在 facts.db 里。打开后给它们单独建一份索引（App 自己的 index.db），facts.db 不动。"
+          },
+          "docSources": {
+            "type": "string",
+            "title": "分层记忆索引范围",
+            "default": "studio,summary",
+            "description": "studio：读 studios/*/contextloom/studio.db 的 segment/diary/longterm/facts（1.6.19 起的新存储，只有最近几天）；summary：读旧的 memory/summaries/*.json（已停写，但是历史全量）；两者可逗号共隔同时开"
+          },
+          "docCandidates": {
+            "type": "number",
+            "title": "分层记忆候选数",
+            "default": 12,
+            "description": "分层记忆每次最多召回多少块，再与 facts 结果合并排序"
           }
         }
       }

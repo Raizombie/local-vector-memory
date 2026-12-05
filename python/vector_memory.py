@@ -396,6 +396,641 @@ def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 
 
+# -------------------------------------------------------------- doc index --- #
+# 分层记忆（1.6 起）把内容摊成 summaries/*.json、longterm.md、week.md、today.md、
+# daily/*.md。这些都不在 facts.db 里，语义检索够不到。这里给它们单独建一份索引，
+# 放在 App 自己的 dataDir 下（index.db），facts.db 只读不动。
+
+DOC_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS doc_files (
+  source_path TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  day TEXT,
+  file_hash TEXT NOT NULL,
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS doc_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_path TEXT NOT NULL,
+  source TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  day TEXT,
+  heading TEXT,
+  chunk_index INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_path ON doc_chunks(source_path);
+CREATE INDEX IF NOT EXISTS idx_doc_chunks_agent ON doc_chunks(agent);
+
+CREATE TABLE IF NOT EXISTS doc_embeddings (
+  chunk_id INTEGER PRIMARY KEY,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  content_hash TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(chunk_id) REFERENCES doc_chunks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_doc_embeddings_model ON doc_embeddings(model, dims);
+"""
+
+# 1.6.19 起记忆产物搬进了 studios/<id>/contextloom/studio.db，
+# 那边已经是切好的句子（sentences[].text + sources[]），不再需要自己分块。
+# summary 指向旧的 agents/<id>/memory/summaries/*.json（已停写，作为历史存档保留）。
+DOC_SOURCES_DEFAULT = "studio,summary"
+DOC_CHUNK_CHARS = 600
+
+# studio.db 里值得索引的 kind（kind_id → 源名）
+STUDIO_KINDS = {2: "facts", 3: "longterm", 5: "segment", 7: "diary"}
+STUDIO_PREFIX = "studio:"
+
+
+def index_db_path(req, home):
+    """索引库固定在 App 的 dataDir；拿不到 dataDir 时退回 app-data 约定路径。"""
+    data_dir = req.get("data_dir")
+    if not data_dir:
+        data_dir = os.path.join(home, "app-data", "local-vector-memory")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(data_dir, "index.db")
+
+
+def open_index_db(req, home):
+    path = index_db_path(req, home)
+    con = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000.0)
+    con.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+    con.execute("PRAGMA foreign_keys = ON")
+    con.row_factory = sqlite3.Row
+    con.executescript(DOC_SCHEMA_SQL)
+    con.commit()
+    return con
+
+
+def split_markdown(text, max_chars=DOC_CHUNK_CHARS):
+    """按空行分段；超长段落按行累积再切，避免单块过长稀释语义。"""
+    blocks = []
+    for para in re.split(r"\n\s*\n", str(text or "").strip()):
+        para = para.strip()
+        if not para:
+            continue
+        if len(para) <= max_chars:
+            blocks.append(para)
+            continue
+        buf = ""
+        for line in para.split("\n"):
+            if buf and len(buf) + len(line) + 1 > max_chars:
+                blocks.append(buf.strip())
+                buf = line
+            else:
+                buf = (buf + "\n" + line) if buf else line
+        if buf.strip():
+            blocks.append(buf.strip())
+    return blocks
+
+
+def chunks_for_summary(path):
+    """会话摘要：按 ### 小节切，带着 session_id 和本地日期。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as err:
+        log("摘要读取失败 %s：%s" % (path, err))
+        return []
+    summary = str(data.get("summary") or "").strip()
+    if not summary:
+        return []
+    span = data.get("source_time_range") or {}
+    local_dates = span.get("localDates") or []
+    day = str(local_dates[0]) if local_dates else (str(data.get("created_at") or "")[:10] or None)
+
+    parts, heading, buf = [], None, []
+    for line in summary.split("\n"):
+        m = re.match(r"^#{2,6}\s+(.+)$", line.strip())
+        if m:
+            body = "\n".join(buf).strip()
+            if body:
+                parts.append((heading, body))
+            heading, buf = m.group(1).strip(), []
+        else:
+            buf.append(line)
+    body = "\n".join(buf).strip()
+    if body:
+        parts.append((heading, body))
+    if not parts:
+        parts = [(None, summary)]
+
+    out = []
+    for head, body in parts:
+        for piece in split_markdown(body):
+            out.append({"heading": head, "content": piece, "day": day})
+    return out
+
+
+def chunks_for_markdown(path, day_hint=None):
+    """长期/周/日：按 ## 小节切，没有小节就整段切。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except Exception as err:
+        log("读取失败 %s：%s" % (path, err))
+        return []
+    if not text.strip():
+        return []
+    out, heading, buf = [], None, []
+    for line in text.split("\n"):
+        m = re.match(r"^#{1,6}\s+(.+)$", line.strip())
+        if m:
+            body = "\n".join(buf).strip()
+            if body:
+                for piece in split_markdown(body):
+                    out.append({"heading": heading, "content": piece, "day": day_hint})
+            heading, buf = m.group(1).strip(), []
+        else:
+            buf.append(line)
+    body = "\n".join(buf).strip()
+    if body:
+        for piece in split_markdown(body):
+            out.append({"heading": heading, "content": piece, "day": day_hint})
+    # 标题里的日期优先当 day（week.md 的 "## 2026-11-24"）
+    for item in out:
+        if item["day"] is None and item["heading"]:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})", item["heading"])
+            if m:
+                item["day"] = m.group(1)
+    return out
+
+
+def studio_db_paths(home):
+    """列出 studios/*/contextloom/studio.db（一个 Studio 一个库）。"""
+    base = os.path.join(home, "studios")
+    out = []
+    if not os.path.isdir(base):
+        return out
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name, "contextloom", "studio.db")
+        if os.path.exists(path):
+            out.append((name, path))
+    return out
+
+
+def chunk_sentences(sentences, max_chars=DOC_CHUNK_CHARS):
+    """把带 sources 的句子数组聚成块：既保留溯源，又不让单块太短。"""
+    out, buf, refs = [], [], []
+    for item in sentences or []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        if buf and len("\n".join(buf + [text])) > max_chars:
+            out.append({"text": "\n".join(buf), "refs": list(dict.fromkeys(refs))})
+            buf, refs = [], []
+        buf.append(text)
+        for src in item.get("sources") or []:
+            if isinstance(src, str):
+                refs.append(src)
+    if buf:
+        out.append({"text": "\n".join(buf), "refs": list(dict.fromkeys(refs))})
+    return out
+
+
+def chunks_for_studio_body(source, body):
+    """把 studio.db 的 body 变成统一的块格式。
+
+    refs 存成 memory_dig 认的格式（segment:<id> / diary:<id> / longterm:<id>），
+    这样搜到一条就能直接拿 ref 去下钻原文。
+    """
+    node_id = str(body.get("id") or "").strip()
+    node_ref = "%s:%s" % (source, node_id) if node_id else None
+    if source in ("segment", "diary"):
+        day = body.get("day") or str(body.get("occurredAt") or "")[:10] or None
+        heading = body.get("title") or body.get("day") or None
+        return [
+            {"heading": heading, "content": piece["text"], "day": day,
+             "refs": node_ref or ",".join(piece["refs"])}
+            for piece in chunk_sentences(body.get("sentences"))
+        ]
+    if source == "longterm":
+        return [
+            {"heading": "长期画像", "content": piece["text"],
+             "day": body.get("day"), "refs": node_ref or ",".join(piece["refs"])}
+            for piece in chunk_sentences(body.get("portrait"))
+        ]
+    if source == "facts":
+        out = []
+        for fact in body.get("facts") or []:
+            if not isinstance(fact, dict):
+                continue
+            text = str(fact.get("text") or "").strip()
+            if not text:
+                continue
+            out.append({
+                "heading": "重要事实", "content": text,
+                "day": fact.get("confirmedDay") or body.get("day"),
+                "refs": node_ref or ",".join([s for s in (fact.get("sources") or []) if isinstance(s, str)]),
+            })
+        return out
+    return []
+
+
+def collect_studio_entries(home, agent):
+    """把 studio.db 的记忆产物读成与文件等价的条目。
+
+    longterm / facts 是版本化快照（body 带 version / previous），
+    只取最新那一版；segment / diary 是增量内容，全保留。
+    """
+    entries = []
+    latest = {}
+    for studio_id, db in studio_db_paths(home):
+        try:
+            con = sqlite3.connect(
+                "file:%s?mode=ro" % db.replace("?", "%3f"), uri=True, timeout=10
+            )
+            con.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+            con.row_factory = sqlite3.Row
+        except Exception as err:
+            log("studio.db 打不开 %s：%s" % (db, err))
+            continue
+        try:
+            rows = con.execute(
+                "SELECT seq, item_id, kind_id, body FROM items "
+                "WHERE kind_id IN (2, 3, 5, 7) ORDER BY seq"
+            ).fetchall()
+        except Exception as err:
+            log("studio.db 读取失败 %s：%s" % (db, err))
+            rows = []
+        finally:
+            con.close()
+
+        for row in rows:
+            source = STUDIO_KINDS.get(row["kind_id"])
+            if not source:
+                continue
+            raw = row["body"]
+            if not isinstance(raw, str):
+                continue
+            try:
+                body = json.loads(raw)
+            except Exception:
+                continue
+            if str(body.get("agent") or "") != agent:
+                continue
+            entry = {
+                "vpath": "%s%s:%s:%s" % (STUDIO_PREFIX, studio_id, source, row["item_id"]),
+                "source": source,
+                "day": body.get("day") or str(body.get("occurredAt") or "")[:10] or None,
+                "raw": raw,
+                "body": body,
+                "version": int(body.get("version") or 0),
+                "seq": int(row["seq"]),
+            }
+            if source in ("longterm", "facts"):
+                key = (studio_id, source)
+                best = latest.get(key)
+                if best is None or (entry["version"], entry["seq"]) > (best["version"], best["seq"]):
+                    latest[key] = entry
+            else:
+                entries.append(entry)
+
+    entries.extend(latest.values())
+    for entry in entries:
+        entry["chunks"] = chunks_for_studio_body(entry["source"], entry["body"])
+    return [e for e in entries if e["chunks"]]
+
+
+def doc_sources(home, agent, enabled):
+    """列出要索引的文件：(source, path, day_hint)。"""
+    wanted = {s.strip() for s in str(enabled or "").split(",") if s.strip()}
+    base = os.path.join(home, "agents", agent, "memory")
+    if not os.path.isdir(base):
+        return []
+    found = []
+    if "longterm" in wanted or "layer" in wanted:
+        for name in ("longterm.md", "week.md", "today.md"):
+            p = os.path.join(base, name)
+            if os.path.exists(p):
+                found.append((name[:-3], p, None))
+    if "daily" in wanted or "layer" in wanted:
+        d = os.path.join(base, "daily")
+        if os.path.isdir(d):
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith(".md"):
+                    found.append(("daily", os.path.join(d, fn), fn[:-3]))
+    if "summary" in wanted or "all" in wanted:
+        d = os.path.join(base, "summaries")
+        if os.path.isdir(d):
+            for fn in sorted(os.listdir(d)):
+                if fn.endswith(".json"):
+                    found.append(("summary", os.path.join(d, fn), None))
+    return found
+
+
+def ensure_doc_columns(con):
+    """老库升级：doc_chunks 需要 refs 列（溯源锚点）。"""
+    cols = {row[1] for row in con.execute("PRAGMA table_info(doc_chunks)").fetchall()}
+    if "refs" not in cols:
+        try:
+            con.execute("ALTER TABLE doc_chunks ADD COLUMN refs TEXT")
+            con.commit()
+        except sqlite3.Error as err:
+            log("加 refs 列失败：%s" % err)
+
+
+def refresh_doc_index(con, config, home, agent, limit):
+    """同步索引：变了的重切重嵌，文件没了的删块。幂等，随时可重入。"""
+    enabled_raw = str(config.get("doc_sources") or DOC_SOURCES_DEFAULT)
+    enabled = {s.strip() for s in enabled_raw.split(",") if s.strip()}
+    model = str(config.get("model") or "").strip()
+    dims = int(config.get("dims") or 0)
+    ensure_doc_columns(con)
+
+    # studio.db 里的记忆产物：当成虚拟文件参与同一套对账/增量逻辑
+    studio_cache = {}
+    if "studio" in enabled or "all" in enabled:
+        try:
+            for entry in collect_studio_entries(home, agent):
+                studio_cache[entry["vpath"]] = entry
+        except Exception as err:
+            log("studio 源读取失败：%s" % err)
+
+    files = doc_sources(home, agent, enabled_raw)
+    for vpath, entry in studio_cache.items():
+        files.append((entry["source"], vpath, entry["day"]))
+    seen = {path for _, path, _ in files}
+
+    # 1) 对账：文件已消失的块全删
+    removed = 0
+    for row in con.execute("SELECT source_path FROM doc_files WHERE agent = ?", (agent,)).fetchall():
+        if row["source_path"] not in seen:
+            for chunk in con.execute(
+                "SELECT id FROM doc_chunks WHERE source_path = ?", (row["source_path"],)
+            ).fetchall():
+                con.execute("DELETE FROM doc_embeddings WHERE chunk_id = ?", (chunk["id"],))
+            con.execute("DELETE FROM doc_chunks WHERE source_path = ?", (row["source_path"],))
+            con.execute("DELETE FROM doc_files WHERE source_path = ?", (row["source_path"],))
+            removed += 1
+
+    # 2) 粗筛：内容 hash 没变就跳过
+    changed = []
+    for source, path, day_hint in files:
+        entry = studio_cache.get(path)
+        if entry is not None:
+            chunks = entry["chunks"]
+            digest = hashlib.sha256(
+                "\n".join(
+                    chunk["content"] + "|" + (chunk.get("refs") or "") for chunk in chunks
+                ).encode("utf-8")
+            ).hexdigest()
+            if not chunks:
+                continue
+        else:
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+            except Exception:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            if source == "summary":
+                chunks = chunks_for_summary(path)
+            else:
+                chunks = chunks_for_markdown(path, day_hint)
+        row = con.execute(
+            "SELECT file_hash FROM doc_files WHERE source_path = ?", (path,)
+        ).fetchone()
+        if row and row["file_hash"] == digest:
+            continue
+        changed.append((source, path, day_hint, digest, chunks))
+    if removed:
+        con.commit()
+
+    # 3) 重建变更文件的块
+    pending = []
+    for source, path, day_hint, digest, chunks in changed:
+        old = con.execute(
+            "SELECT id, content_hash FROM doc_chunks WHERE source_path = ?", (path,)
+        ).fetchall()
+        old_by_hash = {r["content_hash"]: r["id"] for r in old}
+        keep, fresh = set(), []
+        for index, chunk in enumerate(chunks):
+            chash = content_hash(chunk["content"])
+            if chash in old_by_hash:
+                cid = old_by_hash[chash]
+                con.execute(
+                    "UPDATE doc_chunks SET refs = ? WHERE id = ?",
+                    (chunk.get("refs") or None, cid),
+                )
+                keep.add(cid)
+                continue
+            fresh.append((index, chunk, chash))
+        for row in old:
+            if row["id"] not in keep:
+                con.execute("DELETE FROM doc_embeddings WHERE chunk_id = ?", (row["id"],))
+                con.execute("DELETE FROM doc_chunks WHERE id = ?", (row["id"],))
+        for index, chunk, chash in fresh:
+            cur = con.execute(
+                """
+                INSERT INTO doc_chunks(source_path, source, agent, day, heading, chunk_index, content, content_hash, refs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (path, source, agent, chunk["day"], chunk["heading"], index,
+                 chunk["content"], chash, chunk.get("refs") or None),
+            )
+            pending.append((cur.lastrowid, chunk["content"], chash))
+        con.execute(
+            """
+            INSERT INTO doc_files(source_path, source, agent, day, file_hash, chunk_count, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_path) DO UPDATE SET
+              source = excluded.source, agent = excluded.agent, day = excluded.day,
+              file_hash = excluded.file_hash, chunk_count = excluded.chunk_count,
+              updated_at = excluded.updated_at
+            """,
+            (path, source, agent, day_hint, digest, len(chunks), _utc_now()),
+        )
+    con.commit()
+
+    # 4) 补嵌入：既包括本轮新切出的块，也包括之前因 limit 截断没嵌完的
+    if model and dims:
+        queued_ids = {row[0] for row in pending}
+        for row in con.execute(
+            """
+            SELECT c.id, c.content, c.content_hash FROM doc_chunks c
+            LEFT JOIN doc_embeddings e ON e.chunk_id = c.id
+            WHERE c.agent = ? AND (e.chunk_id IS NULL OR e.model <> ? OR e.dims <> ?)
+            ORDER BY c.id ASC
+            """,
+            (agent, model, dims),
+        ).fetchall():
+            if row["id"] not in queued_ids:
+                pending.append((row["id"], row["content"], row["content_hash"]))
+
+    processed, failed = 0, 0
+    if pending and model and dims:
+        batch_size = max(1, int(config.get("batch_size") or 32))
+        todo = pending[:max(1, int(limit or 500))]
+        for offset in range(0, len(todo), batch_size):
+            batch = todo[offset:offset + batch_size]
+            try:
+                vectors = embed_texts(config, [row[1] for row in batch])
+            except Exception as err:
+                failed += len(batch)
+                log("文档嵌入失败：%s" % err)
+                break
+            now = _utc_now()
+            for (chunk_id, _, chash), vector in zip(batch, vectors):
+                con.execute(
+                    """
+                    INSERT INTO doc_embeddings(chunk_id, model, dims, vector, content_hash, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                      model = excluded.model, dims = excluded.dims, vector = excluded.vector,
+                      content_hash = excluded.content_hash, updated_at = excluded.updated_at
+                    """,
+                    (chunk_id, model, dims, vector_to_blob(vector), chash, now),
+                )
+                processed += 1
+            con.commit()
+
+    total_chunks = con.execute(
+        "SELECT COUNT(*) FROM doc_chunks WHERE agent = ?", (agent,)
+    ).fetchone()[0]
+    total_vecs = con.execute(
+        "SELECT COUNT(*) FROM doc_embeddings e JOIN doc_chunks c ON c.id = e.chunk_id WHERE c.agent = ?",
+        (agent,),
+    ).fetchone()[0]
+    return {
+        "scanned": len(files),
+        "changed": len(changed),
+        "removed": removed,
+        "processed": processed,
+        "failed": failed,
+        "chunks": total_chunks,
+        "embeddings": total_vecs,
+        "pending": max(0, len(pending) - processed),
+    }
+
+
+def doc_stats(con, agent, config):
+    model = str(config.get("model") or "").strip()
+    dims = int(config.get("dims") or 0)
+    chunks = con.execute(
+        "SELECT COUNT(*) FROM doc_chunks WHERE agent = ?", (agent,)
+    ).fetchone()[0]
+    vecs = con.execute(
+        "SELECT COUNT(*) FROM doc_embeddings e JOIN doc_chunks c ON c.id = e.chunk_id WHERE c.agent = ?",
+        (agent,),
+    ).fetchone()[0]
+    by_source = [
+        {"source": row[0], "chunks": row[1]}
+        for row in con.execute(
+            "SELECT source, COUNT(*) FROM doc_chunks WHERE agent = ? GROUP BY source ORDER BY 2 DESC",
+            (agent,),
+        )
+    ]
+    stale = con.execute(
+        """
+        SELECT COUNT(*) FROM doc_embeddings e
+        JOIN doc_chunks c ON c.id = e.chunk_id
+        WHERE c.agent = ? AND (e.model <> ? OR e.dims <> ?)
+        """,
+        (agent, model, dims),
+    ).fetchone()[0] if model and dims else 0
+    return {
+        "chunks": chunks,
+        "embeddings": vecs,
+        "missing": max(0, chunks - vecs),
+        "stale_model_rows": stale,
+        "by_source": by_source,
+        "coverage": (vecs / chunks) if chunks else 1.0,
+    }
+
+
+def doc_candidates(con, query, query_vector, config, agent, limit):
+    """文档块的召回：关键词 LIKE + 向量余弦，两路各自归一化后再并。"""
+    rows = con.execute(
+        "SELECT id, source, day, heading, content, refs FROM doc_chunks WHERE agent = ?", (agent,)
+    ).fetchall()
+    if not rows:
+        return [], {}
+    needle = str(query or "").strip()
+    keyword_ids = {}
+    if needle:
+        for row in rows:
+            if needle in row["content"] or (row["heading"] and needle in row["heading"]):
+                keyword_ids[row["id"]] = 1.0
+
+    semantic = {}
+    if query_vector:
+        model = str(config.get("model") or "").strip()
+        dims = int(config.get("dims") or 0)
+        for row in con.execute(
+            """
+            SELECT c.id, e.vector FROM doc_embeddings e
+            JOIN doc_chunks c ON c.id = e.chunk_id
+            WHERE c.agent = ? AND e.model = ? AND e.dims = ?
+            """,
+            (agent, model, dims),
+        ).fetchall():
+            vec = blob_to_vector(row["vector"])
+            n = min(len(query_vector), len(vec))
+            score = 0.0
+            for i in range(n):
+                score += query_vector[i] * vec[i]
+            semantic[row["id"]] = max(-1.0, min(1.0, score))
+
+    scored = []
+    for row in rows:
+        sem = semantic.get(row["id"])
+        kw = keyword_ids.get(row["id"], 0.0)
+        if sem is None and not kw:
+            continue
+        recency = score_recency(row["day"]) if row["day"] else 0.0
+        scored.append((row, sem or 0.0, kw, recency))
+    if not scored:
+        return [], {}
+
+    sem_norm = _minmax({row["id"]: sem for row, sem, _, _ in scored})
+    scored.sort(
+        key=lambda item: (
+            0.70 * sem_norm.get(item[0]["id"], 0.0) + 0.20 * item[2] + 0.10 * item[3]
+        ),
+        reverse=True,
+    )
+    picked = scored[:limit]
+    out = []
+    for row, sem, kw, recency in picked:
+        final = 0.70 * sem_norm.get(row["id"], 0.0) + 0.20 * kw + 0.10 * recency
+        out.append({
+            "id": row["id"],
+            "fact": row["content"],
+            "tags": [],
+            "time": row["day"],
+            "session_id": None,
+            "created_at": row["day"],
+            "score": round(final, 6),
+            "semanticScore": round(sem, 6),
+            "ftsScore": round(kw, 6),
+            "semNorm": round(sem_norm.get(row["id"], 0.0), 6),
+            "ftsNorm": round(kw, 6),
+            "tagScore": 0.0,
+            "recencyScore": round(recency, 6),
+            "source": "doc-vector" if sem and not kw else ("doc-keyword" if kw and not sem else "doc-hybrid"),
+            "docSource": row["source"],
+            "heading": row["heading"],
+            "day": row["day"],
+            "refs": row["refs"],
+        })
+    return out, {"pool": len(rows), "scored": len(scored)}
+
+
 # ----------------------------------------------------------------- search --- #
 
 def _weights(config, fusion):
@@ -519,12 +1154,14 @@ def score_recency(raw_date):
     return pow(2.718281828459045, -days / 30.0)
 
 
-def search(con, config, query, limit, tags):
+def search(con, config, query, limit, tags, agent=None, index_con=None):
     warnings = []
     fts_limit = int(config.get("fts_candidates") or 200)
     vec_limit = int(config.get("vector_candidates") or 80)
     model = str(config.get("model") or "").strip()
     dims = int(config.get("dims") or 0)
+
+    query_vector = None
 
     fts_rows = fts_candidates(con, query, fts_limit)
     fts_scores = {}
@@ -601,11 +1238,30 @@ def search(con, config, query, limit, tags):
     if stale:
         warnings.append("有 %d 条向量属于旧模型，跑一次补全即可重建" % stale)
 
+    # 分层记忆通道：summary / longterm / week / daily 不在 facts.db 里，
+    # 走 App 自己的 index.db。doc_sources 为空或 off 时整条通道不启用。
+    doc_total, doc_pool = 0, 0
+    doc_sources_cfg = str(config.get("doc_sources") or "").strip()
+    if index_con is not None and agent and doc_sources_cfg.lower() not in ("", "off", "none", "0"):
+        try:
+            doc_hits, doc_meta = doc_candidates(
+                index_con, query, query_vector, config, agent, int(config.get("doc_candidates") or 12)
+            )
+            doc_pool = doc_meta.get("pool", 0)
+            if doc_hits:
+                doc_total = len(doc_hits)
+                results.extend(doc_hits)
+                results.sort(key=lambda item: item["score"], reverse=True)
+        except Exception as err:
+            warnings.append("分层记忆检索已跳过：%s" % err)
+
     return {
         "results": results[:limit],
         "warnings": warnings,
         "vector_pool": vec_considered,
         "fts_pool": len(fts_rows),
+        "doc_pool": doc_pool,
+        "doc_hits": doc_total,
     }
 
 
@@ -645,23 +1301,41 @@ def cmd_agents(req):
     home = req.get("home")
     config = req.get("config") or {}
     out = []
-    for agent, db in list_agents(home):
+    idx = None
+    if home:
         try:
-            con = open_db(db)
-            if not has_table(con, "fact_embeddings"):
-                init_schema(con)
-            stats = db_stats(con, config)
-            con.close()
-            stats["agent"] = agent
-            stats["db"] = db
-            out.append(stats)
+            idx = open_index_db(req, home)
         except Exception as err:
-            out.append({"agent": agent, "db": db, "error": str(err)})
+            log("索引库打不开：%s" % err)
+            idx = None
+    try:
+        for agent, db in list_agents(home):
+            try:
+                con = open_db(db)
+                if not has_table(con, "fact_embeddings"):
+                    init_schema(con)
+                stats = db_stats(con, config)
+                con.close()
+                stats["agent"] = agent
+                stats["db"] = db
+                if idx is not None:
+                    try:
+                        stats["docs"] = doc_stats(idx, agent, config)
+                    except Exception as err:
+                        stats["docsError"] = str(err)
+                out.append(stats)
+            except Exception as err:
+                out.append({"agent": agent, "db": db, "error": str(err)})
+    finally:
+        if idx is not None:
+            idx.close()
     return {"agents": out}
 
 
 def cmd_status(req):
     con = open_db(resolve_db(req))
+    home = req.get("home")
+    agent = req.get("agent")
     try:
         init_schema(con)
         stats = db_stats(con, req.get("config") or {})
@@ -672,6 +1346,15 @@ def cmd_status(req):
             )
         ]
         stats["recent"] = recent
+        if home and agent:
+            try:
+                idx = open_index_db(req, home)
+                try:
+                    stats["docs"] = doc_stats(idx, agent, req.get("config") or {})
+                finally:
+                    idx.close()
+            except Exception as err:
+                stats["docsError"] = str(err)
         return stats
     finally:
         con.close()
@@ -679,11 +1362,19 @@ def cmd_status(req):
 
 def cmd_search(req):
     con = open_db(resolve_db(req), read_only=True)
+    home = req.get("home")
+    agent = req.get("agent")
+    index_con = None
     try:
+        if home and agent:
+            index_con = open_index_db(req, home)
         return search(con, req.get("config") or {}, str(req.get("query") or ""),
-                      int(req.get("limit") or 10), req.get("tags") or [])
+                      int(req.get("limit") or 10), req.get("tags") or [],
+                      agent=agent, index_con=index_con)
     finally:
         con.close()
+        if index_con is not None:
+            index_con.close()
 
 
 def cmd_backfill(req):
@@ -762,6 +1453,27 @@ def cmd_probe(req):
     }
 
 
+def cmd_docs(req):
+    """手动同步分层记忆索引（summary / longterm / week / daily）。"""
+    home = req.get("home")
+    config = req.get("config") or {}
+    limit = int(req.get("limit") or 500)
+    idx = open_index_db(req, home)
+    try:
+        agent = req.get("agent")
+        if agent:
+            return refresh_doc_index(idx, config, home, agent, limit)
+        out = []
+        for name, _db in list_agents(home):
+            try:
+                out.append({"agent": name, **refresh_doc_index(idx, config, home, name, limit)})
+            except Exception as err:
+                out.append({"agent": name, "error": str(err)})
+        return {"agents": out, "ts": _utc_now()}
+    finally:
+        idx.close()
+
+
 def cmd_maintain(req):
     """扫描所有 agent 库，缺什么补什么。这是后台定时器真正调用的入口。"""
     home = req.get("home")
@@ -782,6 +1494,17 @@ def cmd_maintain(req):
                 con.close()
         except Exception as err:
             entry["error"] = str(err)
+        # 分层记忆（summary / longterm / week / daily）单独一座索引，
+        # 失败不影响 facts 那一支，所以放在同一个 try 之外。
+        if str(config.get("doc_sources") or "").strip().lower() not in ("", "off", "none", "0"):
+            try:
+                idx = open_index_db(req, home)
+                try:
+                    entry["docs"] = refresh_doc_index(idx, config, home, agent, limit * 2)
+                finally:
+                    idx.close()
+            except Exception as err:
+                entry["docsError"] = str(err)
         report.append(entry)
     return {"agents": report, "ts": _utc_now()}
 
@@ -792,6 +1515,7 @@ COMMANDS = {
     "search": cmd_search,
     "backfill": cmd_backfill,
     "maintain": cmd_maintain,
+    "docs": cmd_docs,
     "probe": cmd_probe,
     "ping": lambda req: {"pong": True, "python": sys.version.split()[0]},
 }
